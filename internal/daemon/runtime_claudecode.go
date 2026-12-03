@@ -123,10 +123,40 @@ type streamEvent struct {
 	Message struct {
 		Model string `json:"model"`
 	} `json:"message"`
+	// SinceLast is model_usage_since_last_result: what this result line itself
+	// spent, per model, since the session's previous result line. Kept raw and
+	// decoded separately (sinceLast) so that an unexpected shape costs only this
+	// field, never the whole result line.
+	SinceLast json.RawMessage `json:"model_usage_since_last_result"`
+}
+
+// ccModelUsage is one model's entry in model_usage_since_last_result. Unknown
+// fields are ignored. The thinking tokens are already part of OutputTokens.
+type ccModelUsage struct {
+	CostUSD                  float64 `json:"costUSD"`
+	InputTokens              int64   `json:"inputTokens"`
+	OutputTokens             int64   `json:"outputTokens"`
+	CacheReadInputTokens     int64   `json:"cacheReadInputTokens"`
+	CacheCreationInputTokens int64   `json:"cacheCreationInputTokens"`
+}
+
+// sinceLast decodes model_usage_since_last_result; nil when the line has no
+// such field (an older CLI) or it cannot be read — the caller then falls back
+// to total_cost_usd.
+func (ev streamEvent) sinceLast() map[string]ccModelUsage {
+	if len(ev.SinceLast) == 0 {
+		return nil
+	}
+	var m map[string]ccModelUsage
+	if json.Unmarshal(ev.SinceLast, &m) != nil {
+		return nil
+	}
+	return m
 }
 
 // outcome is the raw result of a single `claude` process, before it is mapped
-// onto a RunResult.
+// onto a RunResult. The cost and token fields are this process's own spend,
+// summed over all of its result lines (see addResult).
 type outcome struct {
 	sessionID           string
 	resultText          string
@@ -143,6 +173,50 @@ type outcome struct {
 	cacheCreationTokens int64
 	sawResult           bool
 	waitErr             error
+	// lastTotalUSD is the session's running total_cost_usd as of the last
+	// result line seen (haveTotal), the baseline for the fallback in addResult.
+	lastTotalUSD float64
+	haveTotal    bool
+}
+
+// addResult books one result line's own share of the spend.
+//
+// total_cost_usd is the SESSION's running total and grows across --resume.
+// Booked as it stands, every resumed invocation (a continuation, a blocked
+// task woken again, the handover after the turn limit) pays again for all
+// invocations before it.
+//
+// With model_usage_since_last_result the line names its own share per model,
+// money and tokens alike; those are summed.
+//
+// Without it (an older CLI) the money is total_cost_usd minus the session's
+// total before this line: the previous line of this process, or the baseline
+// the caller passed to stream. Where neither is known (the first line of a
+// resumed process whose earlier total nobody kept) the total is booked as it
+// stands — that may overcount, but nothing better is available. A total below
+// the baseline does not carry the session's history and is booked as-is. The
+// tokens are then the line's usage, which is per invocation already.
+func (o *outcome) addResult(ev streamEvent) {
+	if since := ev.sinceLast(); since != nil {
+		for _, m := range since {
+			o.costUSD += m.CostUSD
+			o.inputTokens += m.InputTokens
+			o.outputTokens += m.OutputTokens
+			o.cacheReadTokens += m.CacheReadInputTokens
+			o.cacheCreationTokens += m.CacheCreationInputTokens
+		}
+	} else {
+		if o.haveTotal && ev.TotalCostUSD >= o.lastTotalUSD {
+			o.costUSD += ev.TotalCostUSD - o.lastTotalUSD
+		} else {
+			o.costUSD += ev.TotalCostUSD
+		}
+		o.inputTokens += ev.Usage.InputTokens
+		o.outputTokens += ev.Usage.OutputTokens
+		o.cacheReadTokens += ev.Usage.CacheReadTokens
+		o.cacheCreationTokens += ev.Usage.CacheCreationTokens
+	}
+	o.lastTotalUSD, o.haveTotal = ev.TotalCostUSD, true
 }
 
 // truncated recognizes the run that ended at the turn limit: Claude Code then
@@ -293,8 +367,9 @@ func claudeProjectKey(cwd string) string {
 }
 
 // stream starts a `claude` process, passes every stream-json line 1:1 into the
-// recording and collects the raw result from it.
-func (c *ClaudeCode) stream(ctx context.Context, spec RunSpec, args []string, onEvent func(kind string, payload json.RawMessage)) (outcome, error) {
+// recording and collects the raw result from it. baseline, when not nil, is the
+// session's total_cost_usd before this process (see addResult).
+func (c *ClaudeCode) stream(ctx context.Context, spec RunSpec, args []string, baseline *float64, onEvent func(kind string, payload json.RawMessage)) (outcome, error) {
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
 	// Working directory and home are separate: Claude Code looks for CLAUDE.md,
 	// .claude/agents, skills and commands relative to the cwd — that way a
@@ -317,6 +392,9 @@ func (c *ClaudeCode) stream(ctx context.Context, spec RunSpec, args []string, on
 	}
 
 	var out outcome
+	if baseline != nil {
+		out.lastTotalUSD, out.haveTotal = *baseline, true
+	}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8<<20)
 	for scanner.Scan() {
@@ -349,11 +427,7 @@ func (c *ClaudeCode) stream(ctx context.Context, spec RunSpec, args []string, on
 			out.numTurns = ev.NumTurns
 			out.isError = ev.IsError
 			out.errors = ev.Errors
-			out.costUSD = ev.TotalCostUSD
-			out.inputTokens = ev.Usage.InputTokens
-			out.outputTokens = ev.Usage.OutputTokens
-			out.cacheReadTokens = ev.Usage.CacheReadTokens
-			out.cacheCreationTokens = ev.Usage.CacheCreationTokens
+			out.addResult(ev)
 		}
 	}
 	out.waitErr = cmd.Wait()
@@ -365,7 +439,9 @@ func (c *ClaudeCode) stream(ctx context.Context, spec RunSpec, args []string, on
 
 func (c *ClaudeCode) Run(ctx context.Context, spec RunSpec, onEvent func(kind string, payload json.RawMessage)) (RunResult, error) {
 	args, _ := c.buildArgs(spec)
-	out, err := c.stream(ctx, spec, args, onEvent)
+	// No baseline: a fresh session starts at 0 anyway, and for a resumed one
+	// the earlier total is not known here.
+	out, err := c.stream(ctx, spec, args, nil, onEvent)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -398,7 +474,7 @@ func (c *ClaudeCode) Run(ctx context.Context, spec RunSpec, onEvent func(kind st
 	if out.truncated() {
 		res.Status = "incomplete"
 		res.Error = fmt.Sprintf("turn limit reached (%d turns) — run cut off before it produced a result", out.numTurns)
-		res.Result = c.summarize(ctx, spec, out.sessionID, onEvent, &res)
+		res.Result = c.summarize(ctx, spec, out, onEvent, &res)
 		return res, nil
 	}
 	if out.waitErr != nil && !out.sawResult {
@@ -450,8 +526,11 @@ func (c *ClaudeCode) Run(ctx context.Context, spec RunSpec, onEvent func(kind st
 // Best-effort: if the extra run fails (no session ID, timeout, error), the main
 // run's error text stands — the follow-up task is then created without a
 // handover, but it is created. The cost of the extra run is added to the result
-// so that billing stays complete.
-func (c *ClaudeCode) summarize(ctx context.Context, spec RunSpec, sessionID string, onEvent func(kind string, payload json.RawMessage), res *RunResult) string {
+// so that billing stays complete — its OWN cost only: it resumes the same
+// session, whose running total already contains the main run. The main run's
+// last total is handed on as the baseline for a CLI without per-line usage.
+func (c *ClaudeCode) summarize(ctx context.Context, spec RunSpec, main outcome, onEvent func(kind string, payload json.RawMessage), res *RunResult) string {
+	sessionID := main.sessionID
 	if sessionID == "" {
 		return ""
 	}
@@ -463,7 +542,11 @@ func (c *ClaudeCode) summarize(ctx context.Context, spec RunSpec, sessionID stri
 	sctx, cancel := context.WithTimeout(ctx, maxTurnsSummaryTimeout)
 	defer cancel()
 
-	out, err := c.stream(sctx, spec, args, onEvent)
+	var baseline *float64
+	if main.haveTotal {
+		baseline = &main.lastTotalUSD
+	}
+	out, err := c.stream(sctx, spec, args, baseline, onEvent)
 	res.CostUSD += out.costUSD
 	res.InputTokens += out.inputTokens
 	res.OutputTokens += out.outputTokens

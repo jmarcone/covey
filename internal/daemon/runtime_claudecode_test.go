@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -424,4 +426,147 @@ EOF`)
 	if strings.Contains(string(got), "--mcp-config") || strings.Contains(string(got), "mcp__covey") {
 		t.Fatalf("without an MCP config no MCP flags:\n%s", got)
 	}
+}
+
+// ccUsage is one model's entry of model_usage_since_last_result.
+func ccUsage(cost float64, in, out, read, write int64) string {
+	return fmt.Sprintf(`{"inputTokens":%d,"outputTokens":%d,"cacheReadInputTokens":%d,"cacheCreationInputTokens":%d,"webSearchRequests":0,"costUSD":%g,"contextWindow":200000}`,
+		in, out, read, write, cost)
+}
+
+// ccResultLine is a result line: total_cost_usd is the session's running
+// total, since (model_usage_since_last_result, left out when empty) this
+// line's own share. The top-level usage is set to figures that must NOT be
+// booked when the since-last map is there.
+func ccResultLine(subtype, terminal, result string, total float64, since string) string {
+	line := fmt.Sprintf(`{"type":"result","subtype":%q,"terminal_reason":%q,"is_error":false,"session_id":"sess-cc","num_turns":3,"result":%q,"total_cost_usd":%g,"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":1,"cache_creation_input_tokens":1}`,
+		subtype, terminal, result, total)
+	if since != "" {
+		line += `,"model_usage_since_last_result":` + since
+	}
+	return line + "}"
+}
+
+// byResume answers with the main run's lines, or with the summary's when the
+// process was started with --resume.
+func byResume(main, resume string) string {
+	return "if printf '%s\\n' \"$@\" | grep -q -- '--resume'; then\ncat <<'EOF'\n" + resume +
+		"\nEOF\nelse\ncat <<'EOF'\n" + main + "\nEOF\nfi"
+}
+
+func near(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
+
+const ccDone = `COVEY_STATUS: {"status":"done","result":"fertig"}`
+
+// A continuation (or a blocked task woken again) resumes a session that
+// already cost 4.3 in earlier invocations. Its line says total 5.0; what THIS
+// run spent is the 0.7 since the last result.
+func TestClaudeCodeBooksOnlyTheResumedRunsShare(t *testing.T) {
+	line := ccResultLine("success", "completed", ccDone, 5.0,
+		`{"claude-opus-5-5":`+ccUsage(0.6, 3, 400, 60000, 2000)+
+			`,"claude-haiku-4-5":`+ccUsage(0.1, 10, 20, 0, 30)+`}`)
+	bin, dir := fakeClaude(t, "cat <<'EOF'\n"+line+"\nEOF")
+	res, err := (&ClaudeCode{Binary: bin}).Run(context.Background(),
+		RunSpec{TaskID: "t", Title: "x", HomeDir: dir, ResumeSessionID: "sess-cc", ResumeInput: "weiter"},
+		func(string, json.RawMessage) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !near(res.CostUSD, 0.7) {
+		t.Fatalf("CostUSD = %v, want 0.7 (this run's share, not the session total 5.0)", res.CostUSD)
+	}
+	if res.InputTokens != 13 || res.OutputTokens != 420 || res.CacheReadTokens != 60000 || res.CacheCreationTokens != 2030 {
+		t.Fatalf("tokens must be the since-last sums over all models: %+v", res)
+	}
+}
+
+// The turn limit, then the handover. The summary process resumes the same
+// session, so its total_cost_usd (1.3) already contains the main run (1.0).
+// Booking the two totals gave 2.3 — the main run twice.
+func TestClaudeCodeBooksDeltasAcrossTheHandover(t *testing.T) {
+	main := ccResultLine("error_max_turns", "max_turns", "", 1.0,
+		`{"claude-opus-5-5":`+ccUsage(1.0, 5, 900, 40000, 12000)+`}`)
+	summary := ccResultLine("success", "completed", "## Done\nhalf", 1.3,
+		`{"claude-opus-5-5":`+ccUsage(0.3, 2, 300, 52000, 900)+`}`)
+	bin, dir := fakeClaude(t, byResume(main, summary))
+	res, err := (&ClaudeCode{Binary: bin}).Run(context.Background(),
+		RunSpec{TaskID: "t", Title: "x", HomeDir: dir, MaxTurns: 30}, func(string, json.RawMessage) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "incomplete" || !strings.Contains(res.Result, "half") {
+		t.Fatalf("the handover must still arrive: %+v", res)
+	}
+	if !near(res.CostUSD, 1.3) {
+		t.Fatalf("CostUSD = %v, want 1.3 (main 1.0 + summary 0.3, not the two running totals)", res.CostUSD)
+	}
+	if res.InputTokens != 7 || res.OutputTokens != 1200 || res.CacheReadTokens != 92000 || res.CacheCreationTokens != 12900 {
+		t.Fatalf("tokens must be the sum of both since-last maps: %+v", res)
+	}
+}
+
+// One process, two result lines: both lines' shares count; the status is the
+// later line's.
+func TestClaudeCodeSumsSeveralResultLinesOfOneProcess(t *testing.T) {
+	first := ccResultLine("success", "completed", "", 1.0,
+		`{"claude-opus-5-5":`+ccUsage(1.0, 5, 900, 40000, 12000)+`}`)
+	second := ccResultLine("success", "completed", ccDone, 1.6,
+		`{"claude-opus-5-5":`+ccUsage(0.6, 4, 600, 30000, 1000)+`}`)
+	bin, dir := fakeClaude(t, "cat <<'EOF'\n"+first+"\n"+second+"\nEOF")
+	res, err := (&ClaudeCode{Binary: bin}).Run(context.Background(),
+		RunSpec{TaskID: "t", Title: "x", HomeDir: dir}, func(string, json.RawMessage) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "done" || res.Result != "fertig" {
+		t.Fatalf("status and result are the last line's: %+v", res)
+	}
+	if !near(res.CostUSD, 1.6) || res.InputTokens != 9 || res.OutputTokens != 1500 ||
+		res.CacheReadTokens != 70000 || res.CacheCreationTokens != 13000 {
+		t.Fatalf("both lines' shares must be summed: %+v", res)
+	}
+}
+
+// A CLI without model_usage_since_last_result: the money is the difference of
+// the running totals against the total before, as far as it is known.
+func TestClaudeCodeFallsBackToTotalDifferences(t *testing.T) {
+	old := func(subtype, terminal, result string, total float64, out int64) string {
+		return fmt.Sprintf(`{"type":"result","subtype":%q,"terminal_reason":%q,"session_id":"sess-old","result":%q,"total_cost_usd":%g,"usage":{"input_tokens":2,"output_tokens":%d,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100}}`,
+			subtype, terminal, result, total, out)
+	}
+	run := func(t *testing.T, script string, spec RunSpec) RunResult {
+		t.Helper()
+		bin, dir := fakeClaude(t, script)
+		spec.TaskID, spec.Title, spec.HomeDir = "t", "x", dir
+		res, err := (&ClaudeCode{Binary: bin}).Run(context.Background(), spec, func(string, json.RawMessage) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	t.Run("handover books the summary's delta against the main run's total", func(t *testing.T) {
+		res := run(t, byResume(old("error_max_turns", "max_turns", "", 1.0, 10),
+			old("success", "completed", "## Done\nhalf", 1.3, 20)), RunSpec{MaxTurns: 30})
+		if res.Status != "incomplete" || !near(res.CostUSD, 1.3) {
+			t.Fatalf("main 1.0 + summary (1.3 - 1.0) is 1.3, got %+v", res)
+		}
+		if res.InputTokens != 4 || res.OutputTokens != 30 || res.CacheReadTokens != 2000 || res.CacheCreationTokens != 200 {
+			t.Fatalf("tokens are the two lines' usage summed: %+v", res)
+		}
+	})
+	t.Run("two lines in one process book the later total once", func(t *testing.T) {
+		res := run(t, "cat <<'EOF'\n"+old("success", "completed", "", 1.0, 10)+"\n"+
+			old("success", "completed", ccDone, 1.4, 20)+"\nEOF", RunSpec{})
+		if !near(res.CostUSD, 1.4) || res.OutputTokens != 30 {
+			t.Fatalf("1.0 then 1.4 is 1.4 in all, got %+v", res)
+		}
+	})
+	t.Run("resumed process without a known baseline books its first total", func(t *testing.T) {
+		res := run(t, "cat <<'EOF'\n"+old("success", "completed", ccDone, 2.5, 10)+"\nEOF",
+			RunSpec{ResumeSessionID: "sess-old", ResumeInput: "weiter"})
+		if !near(res.CostUSD, 2.5) {
+			t.Fatalf("without a baseline the total stands, got %+v", res)
+		}
+	})
 }
